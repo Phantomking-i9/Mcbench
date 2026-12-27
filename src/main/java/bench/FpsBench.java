@@ -11,7 +11,6 @@ import java.util.Locale;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.resources.Identifier;
@@ -31,7 +30,7 @@ public class FpsBench implements ClientModInitializer {
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("fpsbench", "overlay"), this::draw);
     }
 
-    private void draw(GuiGraphicsExtractor graphics, DeltaTracker delta) {
+    private void draw(GuiGraphicsExtractor graphics) {
         Minecraft mc = Minecraft.getInstance();
         long now = System.nanoTime();
 
