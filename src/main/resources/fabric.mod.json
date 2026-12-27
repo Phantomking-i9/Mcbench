@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "fpsbench",
+  "version": "1.0.0",
+  "name": "FPS Bench",
+  "description": "Records FPS for 60 seconds so launchers can be compared.",
+  "environment": "client",
+  "entrypoints": { "client": ["bench.FpsBench"] },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4",
+    "fabric-api": "*",
+    "java": ">=25"
+  }
+}
