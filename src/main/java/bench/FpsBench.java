@@ -283,8 +283,8 @@ public class FpsBench implements ClientModInitializer {
         }
 
         @Override
-        public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float delta) {
-            super.extractRenderState(g, mouseX, mouseY, delta);
+        public void extractRenderState(GuiGraphicsExtractor g) {
+            super.extractRenderState(g);
             page = Math.min(page, pages() - 1);
             g.text(font, "Benchmark results, page " + (page + 1) + " of " + pages(), 20, 8, 0xFFFFFF55);
 
