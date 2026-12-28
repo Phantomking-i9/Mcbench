@@ -18,6 +18,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.InactivityFpsLimit;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
@@ -33,6 +34,8 @@ public class FpsBench implements ClientModInitializer {
 
     private final long[] frames = new long[1_000_000];
     private final OperatingSystemMXBean os = (OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
+    private final List<Double> cpuLog = new ArrayList<>(), ramLog = new ArrayList<>();
+    private InactivityFpsLimit oldLimit;
     private Object world;
     private int count, ticks, chunks, samples;
     private long last, elapsed, joined, chunksChanged, gcCount, gcTime, uptime;
@@ -48,6 +51,8 @@ public class FpsBench implements ClientModInitializer {
 
     private void reset(Object level) {
         world = level;
+        cpuLog.clear();
+        ramLog.clear();
         count = ticks = chunks = samples = 0;
         elapsed = gcCount = gcTime = 0;
         cpu = cpuPeak = systemCpu = heap = heapPeak = 0;
@@ -70,10 +75,17 @@ public class FpsBench implements ClientModInitializer {
 
     private void tick(Minecraft mc) {
         if (mc.level == null) {
+            restoreLimit(mc);
             world = null;
             return;
         }
         if (mc.level != world) reset(mc.level);
+
+        // Stop the idle (AFK) limiter from lowering FPS during the hands-off test
+        if (!done && oldLimit == null) {
+            oldLimit = mc.options.inactivityFpsLimit().get();
+            mc.options.inactivityFpsLimit().set(InactivityFpsLimit.MINIMIZED);
+        }
 
         int loaded = mc.level.getChunkSource().getLoadedChunksCount();
         if (loaded != chunks) {
@@ -99,17 +111,42 @@ public class FpsBench implements ClientModInitializer {
                 heap += used;
                 heapPeak = Math.max(heapPeak, used);
                 samples++;
+                cpuLog.add(process);
+                ramLog.add(used);
             }
         }
 
         if (done && count > 0) {
             List<String> report = report(mc);
-            double[] graph = graph();
+            double[] fps = graph();
+            double[] spread = spread();
+            double[] cpuGraph = cpuLog.stream().mapToDouble(Double::doubleValue).toArray();
+            double[] ramGraph = ramLog.stream().mapToDouble(Double::doubleValue).toArray();
+            restoreLimit(mc);
             count = 0;
             save(report);
             mc.disconnectFromWorld(ClientLevel.DEFAULT_QUIT_MESSAGE);
-            mc.gui.setScreen(new Results(report, graph));
+            mc.gui.setScreen(new Results(report, fps, cpuGraph, ramGraph, spread));
         }
+    }
+
+    private void restoreLimit(Minecraft mc) {
+        if (oldLimit != null) {
+            mc.options.inactivityFpsLimit().set(oldLimit);
+            oldLimit = null;
+        }
+    }
+
+    // How many frames fall in each FPS range: under 30, 60, 120, 240, 480, and above
+    private double[] spread() {
+        double[] buckets = new double[6];
+        for (int i = 0; i < count; i++) {
+            double fps = 1e9 / frames[i];
+            int b = 0;
+            while (b < 5 && fps >= 30 << b) b++;
+            buckets[b]++;
+        }
+        return buckets;
     }
 
     private static long gc(boolean number) {
@@ -210,7 +247,7 @@ public class FpsBench implements ClientModInitializer {
         add(r, "OS: %s %s", System.getProperty("os.name"), System.getProperty("os.version"));
         add(r, "Java: %s (%s)", System.getProperty("java.version"), System.getProperty("java.vendor"));
         for (String arg : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-            if (arg.startsWith("-X")) r.add("JVM: " + arg);
+            if (arg.startsWith("-X") && !arg.contains("\\") && !arg.contains("/")) r.add("JVM: " + arg);
         }
 
         r.add("== Mods ==");
@@ -251,55 +288,161 @@ public class FpsBench implements ClientModInitializer {
     }
 
     private static class Results extends Screen {
-        private final List<String> lines;
-        private final double[] graph;
-        private int page;
+        private static final String[] TABS = {"Overview", "Graphs", "Details", "Graphics", "System", "Mods", "Settings"};
+        private static final String[] SECTIONS = {"", "", "FPS|CPU", "Graphics", "System", "Mods", "Game settings"};
+        private static final int GREEN = 0xFF4ADE80, BLUE = 0xFF60A5FA, ORANGE = 0xFFFB923C,
+                PINK = 0xFFF472B6, YELLOW = 0xFFFACC15, GREY = 0xFF9CA3AF, WHITE = 0xFFFFFFFF;
+        // 7x7 pixel icons: lightning, chip, memory, clock, warning, chart
+        private static final String[][] ICONS = {
+                {"...##..", "..##...", ".##....", "#####..", "...##..", "..##...", ".##...."},
+                {".#.#.#.", "#######", ".#...#.", "##.#.##", ".#...#.", "#######", ".#.#.#."},
+                {".......", "#######", "#.#.#.#", "#.#.#.#", "#######", ".#.#.#.", "......."},
+                {"..###..", ".#.#.#.", "#..#..#", "#..##.#", "#.....#", ".#...#.", "..###.."},
+                {"...#...", "..###..", "..#.#..", ".##.##.", ".##.##.", "###.###", "#######"},
+                {"......#", "....#.#", "....#.#", "..#.#.#", "..#.#.#", "#.#.#.#", "#######"}};
 
-        Results(List<String> lines, double[] graph) {
+        private final List<String> lines;
+        private final double[] fps, cpu, ram, spread;
+        private int tab, page;
+
+        Results(List<String> lines, double[] fps, double[] cpu, double[] ram, double[] spread) {
             super(Component.literal("Benchmark results"));
             this.lines = lines;
-            this.graph = graph;
-        }
-
-        private int rows() {
-            return Math.max(1, (height - 110) / 10);
-        }
-
-        private int pages() {
-            return 1 + (lines.size() - 1) / rows();
+            this.fps = fps;
+            this.cpu = cpu;
+            this.ram = ram;
+            this.spread = spread;
         }
 
         @Override
         protected void init() {
-            button("< Back", 0, () -> page = (page + pages() - 1) % pages());
-            button("Next >", 1, () -> page = (page + 1) % pages());
-            button("Copy all", 2, () -> minecraft.keyboardHandler.setClipboard(String.join("\n", lines)));
-            button("Done", 3, () -> minecraft.gui.setScreen(new TitleScreen()));
+            int w = (width - 16) / TABS.length;
+            for (int i = 0; i < TABS.length; i++) {
+                int index = i;
+                button(TABS[i], 8 + i * w, 22, w - 2, () -> { tab = index; page = 0; });
+            }
+            int x = width / 2 - 154;
+            button("< Back", x, height - 24, 74, () -> page = Math.max(0, page - 1));
+            button("Next >", x + 78, height - 24, 74, () -> page++);
+            button("Copy all", x + 156, height - 24, 74, () -> minecraft.keyboardHandler.setClipboard(String.join("\n", lines)));
+            button("Done", x + 234, height - 24, 74, () -> minecraft.gui.setScreen(new TitleScreen()));
         }
 
-        private void button(String label, int slot, Runnable action) {
-            addRenderableWidget(Button.builder(Component.literal(label), b -> action.run())
-                    .bounds(width / 2 - 154 + slot * 78, height - 26, 74, 20).build());
+        private void button(String label, int x, int y, int w, Runnable action) {
+            addRenderableWidget(Button.builder(Component.literal(label), b -> action.run()).bounds(x, y, w, 18).build());
+        }
+
+        private String value(String key) {
+            for (String line : lines) {
+                if (line.startsWith(key + ": ")) return line.substring(key.length() + 2);
+            }
+            return "?";
+        }
+
+        private void icon(GuiGraphicsExtractor g, int id, int x, int y, int color) {
+            for (int row = 0; row < 7; row++) {
+                for (int col = 0; col < 7; col++) {
+                    if (ICONS[id][row].charAt(col) == '#') g.fill(x + col, y + row, x + col + 1, y + row + 1, color);
+                }
+            }
+        }
+
+        private void card(GuiGraphicsExtractor g, int x, int y, int w, int h, int icon, String title, String value, int color) {
+            g.fill(x, y, x + w, y + h, 0xFF1F2233);
+            g.fill(x, y, x + 2, y + h, color);
+            icon(g, icon, x + 7, y + 6, color);
+            g.text(font, title, x + 18, y + 6, GREY);
+            float scale = Math.min(2f, (w - 14f) / Math.max(1, font.width(value)));
+            g.pose().pushMatrix();
+            g.pose().translate(x + 7, y + 20);
+            g.pose().scale(scale, scale);
+            g.text(font, value, 0, 0, WHITE);
+            g.pose().popMatrix();
+        }
+
+        private void chart(GuiGraphicsExtractor g, int x, int y, int w, int h, String title, double[] data, int color) {
+            g.fill(x, y, x + w, y + h, 0xFF1F2233);
+            double max = 1, sum = 0;
+            for (double d : data) {
+                max = Math.max(max, d);
+                sum += d;
+            }
+            g.text(font, title, x + 5, y + 4, color);
+            String info = "avg " + Math.round(sum / Math.max(1, data.length)) + "  max " + Math.round(max);
+            g.text(font, info, x + w - 5 - font.width(info), y + 4, GREY);
+            int top = y + 16, bottom = y + h - 4;
+            for (int i = 1; i < 4; i++) {
+                int line = bottom - (bottom - top) * i / 4;
+                g.fill(x + 5, line, x + w - 5, line + 1, 0x22FFFFFF);
+            }
+            for (int i = 0; i < data.length; i++) {
+                int left = x + 5 + i * (w - 10) / data.length;
+                int right = x + 5 + (i + 1) * (w - 10) / data.length;
+                int tall = Math.max(1, (int) (data[i] / max * (bottom - top)));
+                g.fill(left, bottom - tall, Math.max(left + 1, right - 1), bottom, color);
+            }
         }
 
         @Override
         public void extractRenderState(GuiGraphicsExtractor g) {
+            g.fill(0, 0, width, height, 0xF0111320);
+            icon(g, 5, 10, 8, GREEN);
+            g.text(font, "FPS Bench results: " + TABS[tab], 22, 8, WHITE);
+
+            int top = 46, room = height - top - 30, w = width - 16;
+            if (tab == 0) {
+                int cw = w / 4, ch = Math.min(44, room / 4);
+                card(g, 8, top, cw - 4, ch, 0, "Average", value("Average"), GREEN);
+                card(g, 8 + cw, top, cw - 4, ch, 0, "Median", value("Median"), BLUE);
+                card(g, 8 + cw * 2, top, cw - 4, ch, 4, "1% low", value("1% low"), YELLOW);
+                card(g, 8 + cw * 3, top, cw - 4, ch, 4, "0.1% low", value("0.1% low"), ORANGE);
+                int y = top + ch + 4;
+                card(g, 8, y, cw - 4, ch, 1, "CPU avg/peak", value("Game CPU avg / peak"), PINK);
+                card(g, 8 + cw, y, cw - 4, ch, 2, "Heap avg/peak", value("Java heap avg / peak"), BLUE);
+                card(g, 8 + cw * 2, y, cw - 4, ch, 3, "Chunks", value("Chunk loading time"), GREEN);
+                card(g, 8 + cw * 3, y, cw - 4, ch, 2, "RAM given", value("RAM given to game"), YELLOW);
+                y += ch + 4;
+                chart(g, 8, y, w - 4, height - 30 - y, "FPS each second", fps, GREEN);
+            } else if (tab == 1) {
+                int half = w / 2, h = room / 2;
+                chart(g, 8, top, half - 4, h - 4, "FPS", fps, GREEN);
+                chart(g, 8 + half, top, half - 4, h - 4, "CPU %", cpu, PINK);
+                chart(g, 8, top + h, half - 4, h - 4, "Heap MB", ram, BLUE);
+                chart(g, 8 + half, top + h, half - 4, h - 4, "Frames by FPS", spread, ORANGE);
+                g.text(font, "<30  <60  <120  <240  <480  480+", 8 + half + 5, top + h + 16, GREY);
+            } else {
+                list(g, top, room);
+            }
             super.extractRenderState(g);
-            page = Math.min(page, pages() - 1);
-            g.text(font, "Benchmark results, page " + (page + 1) + " of " + pages(), 20, 8, 0xFFFFFF55);
+        }
 
-            double max = 1;
-            for (double fps : graph) max = Math.max(max, fps);
-            g.text(font, "FPS each second (top = " + Math.round(max) + ")", 20, 20, 0xFFAAAAAA);
-            for (int i = 0; i < graph.length; i++) {
-                int x = 20 + i * (width - 40) / graph.length;
-                g.fill(x, 70 - (int) (graph[i] / max * 38), x + Math.max(1, (width - 40) / graph.length - 1), 70, 0xFF55FF55);
+        private void list(GuiGraphicsExtractor g, int top, int room) {
+            List<String> shown = new ArrayList<>();
+            boolean inside = false;
+            for (String line : lines) {
+                if (line.startsWith("==")) inside = line.substring(3).matches("(" + SECTIONS[tab] + ").*");
+                if (inside) shown.add(line);
             }
-
-            int from = page * rows();
-            for (int i = from; i < Math.min(lines.size(), from + rows()); i++) {
-                g.text(font, lines.get(i), 20, 78 + (i - from) * 10, 0xFFFFFFFF);
+            int rows = Math.max(1, room / 12);
+            int pages = 1 + Math.max(0, shown.size() - 1) / rows;
+            page = Math.min(page, pages - 1);
+            for (int i = page * rows; i < Math.min(shown.size(), (page + 1) * rows); i++) {
+                String line = shown.get(i);
+                int y = top + (i - page * rows) * 12;
+                if (i % 2 == 0) g.fill(8, y - 2, width - 8, y + 10, 0xFF1F2233);
+                int split = line.indexOf(':');
+                if (line.startsWith("==")) {
+                    g.text(font, line.replace("=", "").trim(), 14, y, YELLOW);
+                } else if (split > 0) {
+                    String key = line.substring(0, split + 1);
+                    g.text(font, key, 14, y, BLUE);
+                    g.text(font, line.substring(split + 1), 14 + font.width(key), y, WHITE);
+                } else {
+                    g.text(font, line, 14, y, WHITE);
+                }
             }
+            String label = (page + 1) + " / " + pages;
+            g.text(font, label, width - 10 - font.width(label), 8, GREY);
         }
     }
 }
